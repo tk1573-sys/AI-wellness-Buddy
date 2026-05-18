@@ -17,11 +17,7 @@ _logger = logging.getLogger(__name__)
 @router.get("/health")
 async def health():
     """Liveness probe used by load balancers and deployment platforms."""
-    return {
-        "status": "ok",
-        "service": settings.APP_NAME,
-        "version": settings.APP_VERSION,
-    }
+    return {"status": "ok"}
 
 
 @router.get("/health/full")

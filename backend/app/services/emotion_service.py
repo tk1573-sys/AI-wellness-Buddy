@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import sys
+from contextlib import nullcontext
 
 from app.config import get_settings
 from app.schemas.emotion import EmotionScore, PredictResponse
@@ -30,6 +31,21 @@ logger = logging.getLogger(__name__)
 
 # Module-level singleton — loaded once per worker process.
 _analyzer = None  # type: ignore[var-annotated]
+_torch = None  # type: ignore[var-annotated]
+_torch_checked = False
+
+
+def _get_torch():
+    """Lazily import torch only when needed."""
+    global _torch, _torch_checked
+    if not _torch_checked:
+        _torch_checked = True
+        try:
+            import torch  # noqa: PLC0415
+            _torch = torch
+        except Exception:  # noqa: BLE001
+            _torch = None
+    return _torch
 
 
 def _get_analyzer():
@@ -43,6 +59,9 @@ def _get_analyzer():
     if _analyzer is None:
         logger.info("Loading EmotionAnalyzer (first request in this worker)…")
         try:
+            torch = _get_torch()
+            if torch is not None:
+                torch.set_grad_enabled(False)
             from emotion_analyzer import EmotionAnalyzer  # noqa: PLC0415
             _analyzer = EmotionAnalyzer()
         except (ImportError, MemoryError, OSError, RuntimeError):
@@ -76,13 +95,21 @@ def is_model_loaded() -> bool:
 
 def predict(text: str) -> PredictResponse:
     """Run the hybrid emotion pipeline and return a structured response."""
-    analyzer = _get_analyzer()
+    global _analyzer
+    if _analyzer is None:
+        _get_analyzer()
+    analyzer = _analyzer
 
     if analyzer is None:
         result = _fallback_result(text)
     else:
         try:
-            result = analyzer.classify_emotion(text)
+            torch = _get_torch()
+            inference_ctx = (
+                torch.inference_mode if torch is not None and hasattr(torch, "inference_mode") else nullcontext
+            )
+            with inference_ctx():
+                result = analyzer.classify_emotion(text)
         except Exception:
             logger.exception("EmotionAnalyzer.classify_emotion failed; falling back")
             result = _fallback_result(text)

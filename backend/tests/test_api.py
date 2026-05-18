@@ -49,9 +49,7 @@ async def test_health_returns_200(client):
 
 async def test_health_schema(client):
     data = (await client.get("/health")).json()
-    assert "status" in data
-    assert data["status"] == "ok"
-    assert "version" in data
+    assert data == {"status": "ok"}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -560,4 +558,3 @@ async def test_chat_history_ascending_order(client, db_session):
         "First assistant reply",
         "Second user message",
     ], f"Messages not in ascending order: {contents}"
-
