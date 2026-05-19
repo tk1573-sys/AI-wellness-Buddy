@@ -105,6 +105,8 @@ def create_app() -> FastAPI:
             settings.DATABASE_URL.split("://")[0] if "://" in settings.DATABASE_URL else "unknown",   # driver only — no creds
             settings.FRONTEND_URL or "(not set)",
         )
+        if settings.LOW_MEMORY_MODE:
+            logger.info("LOW_MEMORY_MODE enabled — transformer models disabled")
         try:
             await init_db()
             logger.info("Database tables created / verified.")

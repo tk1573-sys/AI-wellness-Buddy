@@ -33,11 +33,14 @@ logger = logging.getLogger(__name__)
 _analyzer = None  # type: ignore[var-annotated]
 _torch = None  # type: ignore[var-annotated]
 _torch_checked = False
+_low_memory_banner_logged = False
 
 
 def _get_torch():
     """Lazily import torch only when needed."""
     global _torch, _torch_checked
+    if settings.LOW_MEMORY_MODE:
+        return None
     if not _torch_checked:
         _torch_checked = True
         try:
@@ -55,7 +58,12 @@ def _get_analyzer():
     insufficient memory or a missing dependency so that callers can fall back to
     the lightweight keyword-based response instead of raising an exception.
     """
-    global _analyzer
+    global _analyzer, _low_memory_banner_logged
+    if settings.LOW_MEMORY_MODE:
+        if not _low_memory_banner_logged:
+            logger.info("LOW_MEMORY_MODE enabled — transformer models disabled")
+            _low_memory_banner_logged = True
+        return None
     if _analyzer is None:
         logger.info("Loading EmotionAnalyzer (first request in this worker)…")
         try:
@@ -64,9 +72,9 @@ def _get_analyzer():
                 torch.set_grad_enabled(False)
             from emotion_analyzer import EmotionAnalyzer  # noqa: PLC0415
             _analyzer = EmotionAnalyzer()
-        except (ImportError, MemoryError, OSError, RuntimeError):
+        except Exception:  # noqa: BLE001
             logger.warning(
-                "EmotionAnalyzer failed to load (possible OOM or missing dependency); "
+                "EmotionAnalyzer failed to load; "
                 "falling back to keyword-based emotion detection.",
                 exc_info=True,
             )

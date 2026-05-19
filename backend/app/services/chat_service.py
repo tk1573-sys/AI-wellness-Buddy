@@ -11,10 +11,10 @@ import time
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.models.chat import ChatHistory
 from app.models.emotion import EmotionLog
 from app.schemas.chat import ChatRequest, ChatResponse
-from app.services.emotion_service import predict
 from app.utils import find_project_root
 
 # Add the AI core (project root) to sys.path once.
@@ -23,10 +23,12 @@ if str(_root) not in sys.path:
     sys.path.insert(0, str(_root))
 
 logger = logging.getLogger(__name__)
+settings = get_settings()
 
 # Per-process pipeline registry (same isolation strategy as the original
 # api_service.py, but now keyed by database user_id instead of arbitrary str).
 _pipelines: dict[int, object] = {}
+_low_memory_pipeline_log_emitted = False
 
 _RECENT_EMOTION_LIMIT = 20
 
@@ -44,6 +46,13 @@ def _get_pipeline(user_id: int):
     constructed due to insufficient memory or a missing dependency so
     that callers can use the inline fallback response instead.
     """
+    global _low_memory_pipeline_log_emitted
+    if settings.LOW_MEMORY_MODE:
+        if not _low_memory_pipeline_log_emitted:
+            logger.info("LOW_MEMORY_MODE enabled — transformer models disabled")
+            _low_memory_pipeline_log_emitted = True
+        return None
+
     if user_id not in _pipelines:
         try:
             from agent_pipeline import WellnessAgentPipeline  # noqa: PLC0415
@@ -57,6 +66,33 @@ def _get_pipeline(user_id: int):
             )
             return None
     return _pipelines[user_id]
+
+
+def _lightweight_chat_fallback(message: str) -> dict:
+    text = (message or "").lower()
+    if any(w in text for w in ("crisis", "suicid", "harm", "end my life")):
+        return {
+            "response": (
+                "I’m really glad you shared this. You deserve immediate support — "
+                "please contact 988 right now (call/text) or your local emergency services."
+            ),
+            "emotion": {"primary_emotion": "crisis", "confidence_score": 0.9},
+            "patterns": {},
+        }
+    if any(w in text for w in ("sad", "depress", "hopeless", "anxious", "overwhelmed", "stress")):
+        return {
+            "response": (
+                "I hear you, and that sounds heavy. Let’s take one small step now: "
+                "try 4 slow breaths, then share what feels hardest in this moment."
+            ),
+            "emotion": {"primary_emotion": "sadness", "confidence_score": 0.7},
+            "patterns": {},
+        }
+    return {
+        "response": "I’m here with you. Tell me a little more about how your day has been feeling.",
+        "emotion": {"primary_emotion": "neutral", "confidence_score": 0.5},
+        "patterns": {},
+    }
 
 
 async def _load_profile_context(db: AsyncSession, user_id: int) -> dict:
@@ -274,11 +310,7 @@ async def handle_chat(
 
     # Run full agent pipeline (emotion → pattern → response)
     t_nlp_start = time.perf_counter()
-    _pipeline_fallback = {
-        "response": "I'm here for you. Could you tell me more about how you're feeling?",
-        "emotion": {"primary_emotion": "neutral", "confidence_score": 0.5},
-        "patterns": {},
-    }
+    _pipeline_fallback = _lightweight_chat_fallback(req.message)
     if pipeline is None:
         logger.warning("Pipeline unavailable for user_id=%d; using fallback response.", user_id)
         result = _pipeline_fallback
