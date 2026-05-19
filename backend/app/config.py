@@ -9,8 +9,9 @@ secrets never appear in source code.
 from __future__ import annotations
 
 from functools import lru_cache
+import os
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -125,6 +126,13 @@ class Settings(BaseSettings):
     LOG_LEVEL: str = "INFO"
 
     # ------------------------------------------------------------------ #
+    # Low-memory mode (Railway free tier safe mode)
+    # ------------------------------------------------------------------ #
+    # When enabled, transformer-based model loading is disabled and the app
+    # uses lightweight keyword/rule-based fallbacks.
+    LOW_MEMORY_MODE: bool | None = None
+
+    # ------------------------------------------------------------------ #
     # Guardian Alert — email (SMTP / SendGrid-ready)
     # ------------------------------------------------------------------ #
     SMTP_HOST: str = ""
@@ -170,6 +178,24 @@ class Settings(BaseSettings):
         case_sensitive=True,
         extra="ignore",
     )
+
+    @model_validator(mode="after")
+    def _default_low_memory_mode_for_railway_production(self) -> "Settings":
+        if self.LOW_MEMORY_MODE is not None:
+            return self
+
+        is_production = self.ENV.lower() == "production"
+        is_railway = any(
+            os.getenv(name)
+            for name in (
+                "RAILWAY_ENVIRONMENT",
+                "RAILWAY_PROJECT_ID",
+                "RAILWAY_SERVICE_ID",
+                "RAILWAY_STATIC_URL",
+            )
+        )
+        self.LOW_MEMORY_MODE = bool(is_production and is_railway)
+        return self
 
 
 @lru_cache
