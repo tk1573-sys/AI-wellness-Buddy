@@ -158,6 +158,13 @@ class Settings(BaseSettings):
     HF_TOKEN: str = ""
 
     # ------------------------------------------------------------------ #
+    # Gemini
+    # ------------------------------------------------------------------ #
+    # API key for Google Gemini chat generation in LOW_MEMORY_MODE.
+    # Railway: add GEMINI_API_KEY in service variables.
+    GEMINI_API_KEY: str = ""
+
+    # ------------------------------------------------------------------ #
     # Guardian Alert — escalation thresholds
     # ------------------------------------------------------------------ #
     # Minimum number of consecutive distress sessions before auto-alerting
