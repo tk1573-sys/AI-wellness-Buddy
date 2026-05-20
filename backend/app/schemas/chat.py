@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -29,6 +29,11 @@ class ChatMessage(BaseModel):
 class ChatResponse(BaseModel):
     session_id: str
     reply: str
+    # Compatibility aliases used by some clients/integrations
+    response: str = ""
+    emotion: str = "neutral"
+    risk_level: str = "low"
+    insights: dict[str, Any] = Field(default_factory=dict)
     primary_emotion: str
     confidence: float = Field(ge=0.0, le=1.0)
     is_high_risk: bool

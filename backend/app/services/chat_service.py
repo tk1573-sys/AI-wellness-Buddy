@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 import logging
 import secrets
 import sys
 import time
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,8 +31,12 @@ settings = get_settings()
 # api_service.py, but now keyed by database user_id instead of arbitrary str).
 _pipelines: dict[int, object] = {}
 _low_memory_pipeline_log_emitted = False
+_gemini_model: object | None = None
+_gemini_init_attempted = False
 
 _RECENT_EMOTION_LIMIT = 20
+_RECENT_CHAT_HISTORY_LIMIT = 8
+_GEMINI_TIMEOUT_SECONDS = 10.0
 
 # Minimum personalization score for a response to be classified as "personalized".
 # A score of 0.4 requires at least a loaded profile (+0.30) plus some emotional
@@ -95,6 +101,49 @@ def _lightweight_chat_fallback(message: str) -> dict:
     }
 
 
+def _lightweight_supportive_fallback(message: str, dominant_emotion: str) -> str:
+    """Return a short, non-repetitive supportive fallback response."""
+    message_text = (message or "").strip()
+    seed = sum(ord(ch) for ch in message_text) % 4 if message_text else 0
+    if dominant_emotion in {"crisis"}:
+        return (
+            "Thank you for telling me this. Your safety matters right now. "
+            "If you might hurt yourself, please call or text 988 immediately."
+        )
+    variants = (
+        "That sounds like a lot to carry. Do you feel most drained by workload, pressure from others, or emotional exhaustion?",
+        "I can hear how heavy this feels. What part is hitting you hardest right now—the pace, expectations, or lack of recovery time?",
+        "It makes sense this feels overwhelming. Would it help to unpack one stress point first so it feels more manageable?",
+        "You’re not overreacting—this sounds genuinely difficult. What has changed most recently that made it spike today?",
+    )
+    return variants[seed]
+
+
+def _get_gemini_model() -> object | None:
+    """Lazily initialize and cache the Gemini model client."""
+    global _gemini_model, _gemini_init_attempted
+
+    if _gemini_model is not None:
+        return _gemini_model
+    if _gemini_init_attempted:
+        return None
+    _gemini_init_attempted = True
+
+    if not settings.GEMINI_API_KEY:
+        logger.warning("Gemini unavailable: GEMINI_API_KEY not set.")
+        return None
+
+    try:
+        import google.generativeai as genai  # noqa: PLC0415
+
+        genai.configure(api_key=settings.GEMINI_API_KEY)
+        _gemini_model = genai.GenerativeModel("gemini-1.5-flash")
+        return _gemini_model
+    except Exception:
+        logger.exception("Gemini init failure")
+        return None
+
+
 async def _load_profile_context(db: AsyncSession, user_id: int) -> dict:
     """Load the user profile and return a context dict for the pipeline."""
     from app.models.profile import UserProfile  # noqa: PLC0415
@@ -138,6 +187,147 @@ async def _load_recent_emotions(db: AsyncSession, user_id: int) -> list[str]:
     )
     emotions = [row[0] for row in result.fetchall()]
     return list(reversed(emotions))
+
+
+async def _load_recent_chat_history(
+    db: AsyncSession,
+    user_id: int,
+    session_id: str | None,
+    limit: int = _RECENT_CHAT_HISTORY_LIMIT,
+) -> list[dict[str, str]]:
+    """Load recent chat turns for prompt context."""
+    stmt = (
+        select(ChatHistory.role, ChatHistory.content)
+        .where(ChatHistory.user_id == user_id)
+        .order_by(ChatHistory.created_at.desc())
+        .limit(max(1, min(limit, 20)))
+    )
+    if session_id:
+        stmt = stmt.where(ChatHistory.session_id == session_id)
+
+    result = await db.execute(stmt)
+    rows = list(reversed(result.fetchall()))
+    return [{"role": role, "content": content} for role, content in rows]
+
+
+def _dominant_emotion(recent_emotions: list[str], fallback_emotion: str) -> str:
+    if not recent_emotions:
+        return fallback_emotion
+    counts = Counter(recent_emotions)
+    return counts.most_common(1)[0][0]
+
+
+def _derive_risk_level(message: str, primary_emotion: str, recent_emotions: list[str]) -> str:
+    text = (message or "").lower()
+    if any(w in text for w in ("suicid", "harm myself", "end my life", "kill myself", "crisis")):
+        return "critical"
+    if primary_emotion == "crisis":
+        return "critical"
+    negative = {"sadness", "anger", "fear", "anxiety", "stress", "crisis"}
+    recent_negative = sum(1 for e in recent_emotions[-3:] if e in negative)
+    if primary_emotion in {"sadness", "anxiety", "stress"} and recent_negative >= 2:
+        return "high"
+    if primary_emotion in {"sadness", "anxiety", "stress", "anger", "fear"}:
+        return "medium"
+    return "low"
+
+
+def _format_recent_history_for_prompt(history: list[dict[str, str]]) -> str:
+    if not history:
+        return "No prior history available."
+    lines: list[str] = []
+    for turn in history:
+        role = "User" if turn["role"] == "user" else "Assistant"
+        text = " ".join((turn.get("content") or "").split())
+        if len(text) > 240:
+            text = f"{text[:237]}..."
+        lines.append(f"- {role}: {text}")
+    return "\n".join(lines)
+
+
+def _build_gemini_prompt(
+    message: str,
+    recent_history: list[dict[str, str]],
+    dominant_emotion: str,
+    risk_level: str,
+    insights: dict[str, Any],
+) -> str:
+    return (
+        "You are AI Wellness Buddy, a supportive mental wellness companion.\n"
+        "Tone requirements:\n"
+        "- empathetic, calm, warm, human\n"
+        "- not robotic, not repetitive, avoid repeating template openings\n"
+        "- do not diagnose or give medical claims\n"
+        "- when safe, ask one focused follow-up question to keep conversation natural\n"
+        "- if risk is high/critical, prioritize immediate safety and gentle grounding\n\n"
+        f"Current user message:\n{message}\n\n"
+        f"Recent chat history:\n{_format_recent_history_for_prompt(recent_history)}\n\n"
+        f"Dominant emotion: {dominant_emotion}\n"
+        f"Risk level: {risk_level}\n"
+        "Personalization insights:\n"
+        f"- Personalization score: {insights.get('personalization_score', 0.0)}\n"
+        f"- Response type: {insights.get('response_type', 'generic')}\n"
+        f"- Matched triggers: {', '.join(insights.get('matched_triggers', [])) or 'none'}\n"
+        f"- Consecutive negatives: {insights.get('consecutive_negatives', 0)}\n"
+        f"- Language preference: {insights.get('language_preference', 'english')}\n\n"
+        "Respond with plain text only (no JSON). Keep it concise (2-4 sentences)."
+    )
+
+
+def _extract_gemini_text(response_obj: object) -> str:
+    text = (getattr(response_obj, "text", "") or "").strip()
+    if text:
+        return text
+    candidates = getattr(response_obj, "candidates", None) or []
+    for candidate in candidates:
+        content = getattr(candidate, "content", None)
+        parts = getattr(content, "parts", None) or []
+        for part in parts:
+            part_text = (getattr(part, "text", "") or "").strip()
+            if part_text:
+                return part_text
+    return ""
+
+
+async def _generate_gemini_reply(
+    user_id: int,
+    session_id: str,
+    prompt: str,
+) -> str | None:
+    model = _get_gemini_model()
+    if model is None:
+        return None
+
+    logger.info("Gemini request started user_id=%d session=%s", user_id, session_id)
+    try:
+        response_obj = await asyncio.wait_for(
+            asyncio.to_thread(
+                model.generate_content,  # type: ignore[attr-defined]
+                prompt,
+                generation_config={
+                    "temperature": 0.75,
+                    "top_p": 0.9,
+                    "max_output_tokens": 220,
+                },
+            ),
+            timeout=_GEMINI_TIMEOUT_SECONDS,
+        )
+        reply = _extract_gemini_text(response_obj)
+        if not reply:
+            logger.warning(
+                "Gemini response empty user_id=%d session=%s; fallback will be used",
+                user_id,
+                session_id,
+            )
+            return None
+        logger.info("Gemini response success user_id=%d session=%s", user_id, session_id)
+        return reply
+    except asyncio.TimeoutError:
+        logger.warning("Gemini timeout user_id=%d session=%s", user_id, session_id)
+        return None
+    except Exception:
+        logger.exception("Gemini failure user_id=%d session=%s", user_id, session_id)
+        return None
 
 
 def _build_personalized_context(
@@ -288,6 +478,7 @@ async def handle_chat(
     # Load user context (profile + emotion history)
     profile_ctx = await _load_profile_context(db, user_id)
     recent_emotions = await _load_recent_emotions(db, user_id)
+    recent_chat_history = await _load_recent_chat_history(db, user_id, req.session_id)
 
     # ── Personalization layer ─────────────────────────────────────────────
     matched_triggers = _match_triggers(req.message, profile_ctx.get("triggers"))
@@ -312,8 +503,49 @@ async def handle_chat(
     t_nlp_start = time.perf_counter()
     _pipeline_fallback = _lightweight_chat_fallback(req.message)
     if pipeline is None:
-        logger.warning("Pipeline unavailable for user_id=%d; using fallback response.", user_id)
-        result = _pipeline_fallback
+        if settings.LOW_MEMORY_MODE:
+            fallback_emotion = (
+                _pipeline_fallback.get("emotion") or {}
+            ).get("primary_emotion", "neutral")
+            dominant_emotion = _dominant_emotion(recent_emotions, fallback_emotion)
+            risk_level = _derive_risk_level(req.message, dominant_emotion, recent_emotions)
+            insights_payload: dict[str, Any] = {
+                "personalization_score": personalization_score,
+                "response_type": response_type,
+                "matched_triggers": matched_triggers,
+                "dominant_emotion": dominant_emotion,
+                "risk_level": risk_level,
+                "consecutive_negatives": context.get("consecutive_negatives", 0),
+                "language_preference": context.get("language_preference", "english"),
+            }
+            prompt = _build_gemini_prompt(
+                message=req.message,
+                recent_history=recent_chat_history,
+                dominant_emotion=dominant_emotion,
+                risk_level=risk_level,
+                insights=insights_payload,
+            )
+            gemini_reply = await _generate_gemini_reply(user_id, session_id, prompt)
+            if gemini_reply:
+                result = {
+                    "response": gemini_reply,
+                    "emotion": {
+                        "primary_emotion": dominant_emotion,
+                        "confidence_score": float(
+                            (_pipeline_fallback.get("emotion") or {}).get("confidence_score", 0.7)
+                        ),
+                    },
+                    "patterns": {"insights": insights_payload, "risk_level": risk_level},
+                }
+            else:
+                result = {
+                    "response": _lightweight_supportive_fallback(req.message, dominant_emotion),
+                    "emotion": _pipeline_fallback.get("emotion") or {},
+                    "patterns": {"insights": insights_payload, "risk_level": risk_level},
+                }
+        else:
+            logger.warning("Pipeline unavailable for user_id=%d; using fallback response.", user_id)
+            result = _pipeline_fallback
     else:
         try:
             result = await asyncio.wait_for(
@@ -334,6 +566,7 @@ async def handle_chat(
     confidence = float(emotion_data.get("confidence_score", 0.5))
     reply_text: str = result.get("response", "")
     patterns: dict = result.get("patterns") or {}
+    insights_payload = patterns.get("insights") or {}
 
     # Safety gate
     crisis_score = (emotion_data.get("final_probabilities") or {}).get("crisis", 0.0)
@@ -342,6 +575,11 @@ async def handle_chat(
     is_high_risk = (
         primary == "crisis"
         or float(crisis_score) >= settings.CRISIS_CONFIDENCE_THRESHOLD
+    )
+    risk_level = (
+        "critical"
+        if primary == "crisis"
+        else ("high" if is_high_risk else _derive_risk_level(req.message, primary, recent_emotions))
     )
     escalation_message = settings.HIGH_RISK_ESCALATION_MESSAGE if is_high_risk else None
 
@@ -398,6 +636,16 @@ async def handle_chat(
     return ChatResponse(
         session_id=session_id,
         reply=reply_text,
+        response=reply_text,
+        emotion=primary,
+        risk_level=risk_level,
+        insights={
+            "dominant_emotion": insights_payload.get("dominant_emotion", primary),
+            "personalization_score": personalization_score,
+            "matched_triggers": matched_triggers,
+            "response_type": response_type,
+            "risk_level": risk_level,
+        },
         primary_emotion=primary,
         confidence=round(confidence, 4),
         is_high_risk=is_high_risk,
