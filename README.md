@@ -734,6 +734,8 @@ The `render.yaml` Blueprint configures a Docker web service + managed PostgreSQL
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | No | `60` | JWT lifetime |
 | `CRISIS_CONFIDENCE_THRESHOLD` | No | `0.6` | High-risk trigger level |
 | `LOG_LEVEL` | No | `INFO` | `DEBUG` for cookie diagnostics |
+| `LOW_MEMORY_MODE` | No | Auto (`true` on Railway production) | Disable local transformer chat generation in low-memory deployments |
+| `GEMINI_API_KEY` | Recommended | `""` | Gemini Flash key used for conversational chat responses in `LOW_MEMORY_MODE` |
 | `RATELIMIT_ENABLED` | No | `true` | Disable in tests |
 | `SMTP_HOST` / `SMTP_*` | No | `""` | Email guardian alerts |
 | `TWILIO_*` | No | `""` | WhatsApp guardian alerts |
