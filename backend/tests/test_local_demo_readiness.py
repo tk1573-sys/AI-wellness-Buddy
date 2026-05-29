@@ -5,9 +5,7 @@ import pytest
 from app.config import Settings
 from app.services import chat_service
 
-pytestmark = pytest.mark.asyncio
-
-
+@pytest.mark.asyncio
 async def test_health_full_returns_component_status(client):
     resp = await client.get("/health/full")
     assert resp.status_code == 200
