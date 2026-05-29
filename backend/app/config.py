@@ -158,11 +158,6 @@ class Settings(BaseSettings):
     HF_TOKEN: str = ""
 
     # ------------------------------------------------------------------ #
-    # Gemini (low-memory conversational generation)
-    # ------------------------------------------------------------------ #
-    GEMINI_API_KEY: str = ""
-
-    # ------------------------------------------------------------------ #
     # Guardian Alert — escalation thresholds
     # ------------------------------------------------------------------ #
     # Minimum number of consecutive distress sessions before auto-alerting
