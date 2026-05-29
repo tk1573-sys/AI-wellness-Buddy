@@ -94,8 +94,25 @@ def _lightweight_chat_fallback(message: str) -> dict:
             "emotion": {"primary_emotion": "sadness", "confidence_score": 0.7},
             "patterns": {},
         }
+    if "tired" in text or "responsibilit" in text:
+        response = (
+            "Carrying so many responsibilities can leave you emotionally exhausted. "
+            "Which responsibility feels most draining right now?"
+        )
+    elif "stress" in text or "work" in text:
+        response = (
+            "Work pressure can build up fast. "
+            "Is the main strain from deadlines, workload, or expectations from others?"
+        )
+    elif "low" in text or "down" in text:
+        response = (
+            "Thanks for sharing that you’re feeling low. "
+            "Did something specific trigger this today, or has it been building over time?"
+        )
+    else:
+        response = "I’m here with you. Tell me a little more about how your day has been feeling."
     return {
-        "response": "I’m here with you. Tell me a little more about how your day has been feeling.",
+        "response": response,
         "emotion": {"primary_emotion": "neutral", "confidence_score": 0.5},
         "patterns": {},
     }
@@ -109,6 +126,22 @@ def _lightweight_supportive_fallback(message: str, dominant_emotion: str) -> str
         return (
             "Thank you for telling me this. Your safety matters right now. "
             "If you might hurt yourself, please call or text 988 immediately."
+        )
+    lower = message_text.lower()
+    if "work stress" in lower or ("work" in lower and "stress" in lower):
+        return (
+            "It sounds like work stress is really peaking right now. "
+            "Would it help to break today into one must-do task and one task you can safely postpone?"
+        )
+    if "feeling low" in lower or "feel low" in lower or "down" in lower:
+        return (
+            "I hear that you’re feeling low, and that can be draining. "
+            "What’s one small thing that usually gives you even a little emotional relief?"
+        )
+    if "tired" in lower and "responsibilit" in lower:
+        return (
+            "Being tired of constant responsibilities can feel overwhelming. "
+            "Which responsibility feels non-negotiable, and which one could be delegated or delayed?"
         )
     variants = (
         "That sounds like a lot to carry. Do you feel most drained by workload, pressure from others, or emotional exhaustion?",
@@ -129,6 +162,10 @@ def _get_gemini_model() -> object | None:
         return None
     _gemini_init_attempted = True
 
+    if settings.LLM_PROVIDER.lower() != "gemini":
+        logger.info("Gemini disabled because LLM_PROVIDER=%s", settings.LLM_PROVIDER)
+        return None
+
     if not settings.GEMINI_API_KEY:
         logger.warning("Gemini unavailable: GEMINI_API_KEY not set.")
         return None
@@ -137,10 +174,11 @@ def _get_gemini_model() -> object | None:
         import google.generativeai as genai  # noqa: PLC0415
 
         genai.configure(api_key=settings.GEMINI_API_KEY)
-        _gemini_model = genai.GenerativeModel("gemini-1.5-flash")
+        _gemini_model = genai.GenerativeModel(settings.GEMINI_MODEL)
+        logger.info("Gemini configured model=%s", settings.GEMINI_MODEL)
         return _gemini_model
-    except Exception:
-        logger.exception("Gemini init failure")
+    except Exception as exc:
+        logger.exception("Gemini init failure: %s", exc)
         return None
 
 
@@ -296,6 +334,12 @@ async def _generate_gemini_reply(
 ) -> str | None:
     model = _get_gemini_model()
     if model is None:
+        logger.warning(
+            "Gemini reply skipped user_id=%d session=%s provider=%s",
+            user_id,
+            session_id,
+            settings.LLM_PROVIDER,
+        )
         return None
 
     logger.info("Gemini request started user_id=%d session=%s", user_id, session_id)
@@ -322,11 +366,11 @@ async def _generate_gemini_reply(
             return None
         logger.info("Gemini response success user_id=%d session=%s", user_id, session_id)
         return reply
-    except asyncio.TimeoutError:
-        logger.warning("Gemini timeout user_id=%d session=%s", user_id, session_id)
+    except asyncio.TimeoutError as exc:
+        logger.warning("Gemini timeout user_id=%d session=%s error=%s", user_id, session_id, exc)
         return None
-    except Exception:
-        logger.exception("Gemini failure user_id=%d session=%s", user_id, session_id)
+    except Exception as exc:
+        logger.exception("Gemini failure user_id=%d session=%s error=%s", user_id, session_id, exc)
         return None
 
 

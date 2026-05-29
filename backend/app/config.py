@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     APP_NAME: str = "AI Wellness Buddy"
     APP_VERSION: str = "2.0.0"
     DEBUG: bool = False
+    DEMO_MODE: bool = False
 
     # ------------------------------------------------------------------ #
     # API
@@ -161,6 +162,8 @@ class Settings(BaseSettings):
     # Gemini (low-memory conversational generation)
     # ------------------------------------------------------------------ #
     GEMINI_API_KEY: str = ""
+    GEMINI_MODEL: str = "gemini-1.5-flash"
+    LLM_PROVIDER: str = "gemini"
 
     # ------------------------------------------------------------------ #
     # Guardian Alert — escalation thresholds
@@ -186,6 +189,9 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _default_low_memory_mode_for_railway_production(self) -> "Settings":
+        if self.DEMO_MODE:
+            self.DATABASE_URL = "sqlite+aiosqlite:///./wellness.db"
+
         if self.LOW_MEMORY_MODE is not None:
             return self
 

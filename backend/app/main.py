@@ -99,11 +99,18 @@ def create_app() -> FastAPI:
     async def lifespan(application: FastAPI):
         logger.info("Starting up %s v%s", settings.APP_NAME, settings.APP_VERSION)
         logger.info(
-            "Config: env=%s debug=%s db=%s frontend_url=%r",
+            "Config: env=%s debug=%s db=%s frontend_url=%r demo_mode=%s",
             settings.ENV,
             settings.DEBUG,
             settings.DATABASE_URL.split("://")[0] if "://" in settings.DATABASE_URL else "unknown",   # driver only — no creds
             settings.FRONTEND_URL or "(not set)",
+            settings.DEMO_MODE,
+        )
+        logger.info(
+            "LLM provider=%s gemini_configured=%s gemini_model=%s",
+            settings.LLM_PROVIDER,
+            bool(settings.GEMINI_API_KEY),
+            settings.GEMINI_MODEL,
         )
         if settings.LOW_MEMORY_MODE:
             logger.info("LOW_MEMORY_MODE enabled — transformer models disabled")
@@ -115,6 +122,14 @@ def create_app() -> FastAPI:
                 "Database initialization failed — app will start without DB.",
                 exc_info=True,
             )
+        if settings.DEMO_MODE:
+            from app.services.demo_seed import seed_demo_data  # noqa: PLC0415
+
+            try:
+                await seed_demo_data()
+                logger.info("Demo mode seed data loaded.")
+            except Exception:
+                logger.exception("Demo data bootstrap failed")
 
         # ── HuggingFace token ─────────────────────────────────────────────
         if settings.HF_TOKEN:
